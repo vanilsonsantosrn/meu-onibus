@@ -42,7 +42,7 @@ async function body(req){if(!req.headers.get('content-type')?.includes('applicat
 async function app(req,env){
  const u=new URL(req.url),p=u.pathname,m=req.method,db=env.DB;
  if(!p.startsWith('/api/')){
-  const asset=await env.ASSETS.fetch(p==='/admin'?new Request(new URL('/admin.html',u),req):req);
+  const asset = await env.ASSETS.fetch(req);
   const h=new Headers(asset.headers);h.set('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https: data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'");h.set('X-Content-Type-Options','nosniff');h.set('Referrer-Policy','strict-origin-when-cross-origin');return new Response(asset.body,{status:asset.status,headers:h});
  }
  if(!db)fail('Banco ainda não configurado.',503);
