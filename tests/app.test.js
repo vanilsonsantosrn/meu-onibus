@@ -14,8 +14,8 @@ test('integração: cadastro, consulta, admin e banners',async()=>{
  assert.equal((await call('/admin/routes','POST',{company_id:1,origin_id:1,destination_id:2,fare:10},ad)).status,200);
  const date=localClock().date;
  assert.equal((await call('/admin/schedules','POST',{route_id:1,departure:'23:59',day_type:'todos',status:'programada'},ad)).status,200);
- assert.equal((await call('/passenger','POST',{name:'Pessoa teste',phone:'84912345678',residence:'Arez',consent:false})).status,400);
- const passenger=await call('/passenger','POST',{name:'Pessoa teste',phone:'84912345678',residence:'Arez',consent:true});assert.equal(passenger.status,200);const pc=passenger.cookie;
+ assert.equal((await call('/passenger','POST',{name:'Pessoa teste',phone:'84912345678',residence_id:1,consent:false})).status,400);
+ const passenger=await call('/passenger','POST',{name:'Pessoa teste',phone:'84912345678',residence_id:1,consent:true});assert.equal(passenger.status,200);const pc=passenger.cookie;
  assert.equal((await call('/admin/data','GET',undefined,pc)).status,401);
  const search=await call('/search','POST',{origin:1,destination:2,date,includePast:true},pc);assert.equal(search.status,200);assert.equal(search.data.rows.length,1);
  assert.equal((await call('/admin/holidays','POST',{date,name:'Feriado teste',city_id:1},ad)).status,200);
@@ -26,7 +26,7 @@ test('integração: cadastro, consulta, admin e banners',async()=>{
  assert.equal((await call('/public')).data.banners.length,1);
  assert.equal((await call('/ad/1/impression','POST')).status,200);
  assert.equal((await call('/ad/1/click','POST')).status,200);
- const panel=await call('/admin/data','GET',undefined,ad);assert.equal(panel.status,200);assert.equal(panel.data.users[0].residence,'Arez');assert.equal(panel.data.banners[0].clicks,1);assert.equal(panel.data.banners[0].impressions,1);assert.equal(panel.data.counts.today,3);
+ const panel=await call('/admin/data','GET',undefined,ad);assert.equal(panel.status,200);assert.equal(panel.data.users[0].residence,'Arez • Sede / Centro');assert.equal(panel.data.banners[0].clicks,1);assert.equal(panel.data.banners[0].impressions,1);assert.equal(panel.data.counts.today,3);
  assert.equal((await call('/admin/banners','POST',{title:'x'},ad,'https://evil.example')).status,403);
  assert.equal((await call('/passenger/delete','POST',undefined,pc)).status,200);
  assert.equal((await call('/admin/data','GET',undefined,ad)).data.users.length,0);
@@ -35,6 +35,34 @@ test('arquivos estáticos e encaminhamento /admin',async()=>{
  const seen=[];
  const env={ASSETS:{async fetch(req){seen.push(new URL(req.url).pathname);return new Response('ok',{headers:{'content-type':'text/html'}})}}};
  const res=await worker.fetch(new Request('https://test.example/admin'),env);
- assert.equal(res.status,200);assert.deepEqual(seen,['/admin.html']);
+ assert.equal(res.status,200);assert.deepEqual(seen,['/admin']);
  assert.match(res.headers.get('content-security-policy'),/frame-ancestors 'none'/);
+});
+test('V2: telefone único, reconhecimento sem exposição de dados, localidade válida',async()=>{
+ const DB=createDB(),env={DB,ADMIN_PASSWORD:'test-password-very-long'},origin='https://test.example';
+ const call=async(path,method='GET',body,cookie)=>{const headers={origin,...(body!==undefined?{'content-type':'application/json'}:{}),...(cookie?{cookie}:{}),'cf-connecting-ip':'127.0.0.2'};const r=await worker.fetch(new Request(origin+'/api'+path,{method,headers,body:body!==undefined?JSON.stringify(body):undefined}),env);return {status:r.status,data:await r.json(),cookie:r.headers.get('set-cookie')?.split(';')[0]}};
+ const pub=await call('/public');assert.ok(pub.data.residenceOptions.length>0);
+ const phone='(84) 99999-1234'; const lookup=await call('/passenger/access','POST',{phone});assert.equal(lookup.data.registered,false);
+ assert.equal((await call('/passenger','POST',{name:'Teste',phone,residence_id:9999,consent:true})).status,400);
+ const entry=await call('/passenger','POST',{name:'Um nome privado',phone,residence_id:1,consent:true});assert.equal(entry.status,200);assert.equal(entry.data.profile.canManage,true);
+ const duplicate=await call('/passenger','POST',{name:'Outro nome',phone:'+55 84 99999-1234',residence_id:1,consent:true});assert.equal(duplicate.status,409);
+ const repeat=await call('/passenger/access','POST',{phone:'+55 84 99999-1234'});assert.equal(repeat.data.registered,true);assert.deepEqual(repeat.data.profile,{canManage:false});assert.deepEqual((await call('/passenger','GET',undefined,repeat.cookie)).data.profile,{canManage:false});
+ assert.equal((await call('/passenger/delete','POST',undefined,repeat.cookie)).status,403);
+ assert.equal((await call('/search','POST',{includePast:true},repeat.cookie)).status,200);
+ assert.equal(DB.sql.prepare('SELECT COUNT(*) total FROM passengers').get().total,1);
+});
+test('V2: importação real idempotente, 68 registros e atualização automática',async()=>{
+ const {readFileSync}=await import('node:fs');
+ const DB=createDB(),sql=DB.sql;
+ const script=readFileSync(new URL('../importar_horarios_dezembro.sql',import.meta.url),'utf8');
+ sql.exec(script);assert.equal(sql.prepare('SELECT COUNT(*) total FROM schedules').get().total,68);
+ const count=sql.prepare("SELECT c.name company,COUNT(*) total FROM schedules s JOIN routes r ON r.id=s.route_id JOIN companies c ON c.id=r.company_id GROUP BY c.name ORDER BY c.name").all();assert.deepEqual(count.map(x=>[x.company,x.total]),[['Barros / Litorânea',23],['CJR',45]]);
+ sql.exec(script);assert.equal(sql.prepare('SELECT COUNT(*) total FROM schedules').get().total,68);
+ const arezSj=sql.prepare("SELECT s.departure,s.day_type FROM schedules s JOIN routes r ON s.route_id=r.id JOIN companies c ON r.company_id=c.id JOIN cities o ON r.origin_id=o.id JOIN cities d ON r.destination_id=d.id WHERE c.name='CJR' AND o.name='Arez' AND d.name='São José de Mipibu' ORDER BY s.departure,s.day_type").all();
+ assert.deepEqual(arezSj.map(x=>[x.departure,x.day_type]),[['08:50','dom'],['17:00','sab'],['17:00','uteis']]);
+ const last=()=>sql.prepare("SELECT value FROM settings WHERE key='schedule_updated_at'").get().value;
+ const prev=last();assert.ok(prev);await new Promise(r=>setTimeout(r,25));
+ sql.exec("UPDATE schedules SET departure='04:51' WHERE id=1");assert.notEqual(last(),prev);
+ assert.ok(sql.prepare('SELECT schedule_updated_at FROM routes WHERE id=(SELECT route_id FROM schedules WHERE id=1)').get().schedule_updated_at);
+ const unchanged=last();await new Promise(r=>setTimeout(r,25));sql.exec("UPDATE schedules SET departure=departure WHERE id=1");assert.equal(last(),unchanged);
 });

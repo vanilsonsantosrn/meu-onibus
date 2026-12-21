@@ -24,7 +24,9 @@ function optionalNum(v,min,max,int=false){if(v===''||v==null)return null;const n
 function flag(v){return v===false||v===0||v==='0'?0:1}
 function enumVal(v,allowed,fallback){const s=v??fallback;if(!allowed.includes(s))fail('Opção inválida.');return s}
 function dateVal(v,required=false){const s=str(v,10,required);if(s&&!dateOk(s))fail('Data inválida.');return s}
+function normalizePhone(v){const n=String(v??'').replace(/\D/g,'');const phone=n.startsWith('55')&&(n.length===12||n.length===13)?n.slice(2):n;if(!/^\d{10,11}$/.test(phone)||!(/^[1-9]{2}/.test(phone)))fail('Informe um telefone válido com DDD (10 ou 11 dígitos).');return phone}
 const tables={
+ residence_options:{municipality:v=>str(v,100,true),locality:v=>str(v,100,true),active:flag},
  cities:{name:v=>str(v,100,true),active:flag},
  companies:{name:v=>str(v,100,true),phone:v=>str(v,40),whatsapp:v=>str(v,30),logo:v=>url(v),active:flag},
  routes:{company_id:positive,origin_id:positive,destination_id:positive,name:v=>str(v,120),fare:v=>optionalNum(v,0,10000),duration:v=>optionalNum(v,1,1440,true),active:flag},
@@ -34,42 +36,78 @@ const tables={
  banners:{title:v=>str(v,140,true),image_url:v=>{if(typeof v==='string'&&/^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(v)&&v.length<=500000)return v;return url(v,true)},target_url:v=>url(v,true),start_date:dateVal,end_date:dateVal,active:flag}
 };
 function record(table,b){const r=Object.fromEntries(Object.entries(tables[table]).map(([k,f])=>[k,f(b[k])]));if(r.origin_id&&r.origin_id===r.destination_id)fail('Origem e destino devem ser diferentes.');if(r.day_type==='especifico'&&!r.specific_date)fail('Informe a data da viagem extra.');if(r.start_date&&r.end_date&&r.start_date>r.end_date)fail('Período inválido.');return r}
-async function session(req,db,role){const raw=(req.headers.get('cookie')||'').split(';').map(s=>s.trim()).find(s=>s.startsWith('mo_'+role+'='))?.split('=')[1];if(!raw||!/^\w{64}$/.test(raw))return null;return one(db,'SELECT * FROM sessions WHERE token_hash=? AND role=? AND expires_at>?',await hash(raw),role,now())}
-async function newSession(db,role,id){const raw=token(),max=role==='admin'?28800:2592000;await run(db,'INSERT INTO sessions VALUES (?,?,?,?)',await hash(raw),role,id??null,now()+max);return cookie('mo_'+role,raw,max)}
+async function session(req,db,role){const raw=(req.headers.get('cookie')||'').split(';').map(s=>s.trim()).find(s=>s.startsWith('mo_'+role+'='))?.split('=')[1];if(!raw||!/^\w{64}$/.test(raw))return null;return one(db,'SELECT s.*,EXISTS(SELECT 1 FROM passenger_management_sessions pm WHERE pm.token_hash=s.token_hash) AS can_manage FROM sessions s WHERE s.token_hash=? AND s.role=? AND s.expires_at>?',await hash(raw),role,now())}
+async function newSession(db,role,id,canManage=false){const raw=token(),max=role==='admin'?28800:2592000;const key=await hash(raw);await run(db,'INSERT INTO sessions(token_hash,role,passenger_id,expires_at) VALUES (?,?,?,?)',key,role,id??null,now()+max);if(canManage&&role==='passenger')await run(db,'INSERT INTO passenger_management_sessions(token_hash) VALUES (?)',key);return cookie('mo_'+role,raw,max)}
 async function logout(req,db,role){const s=await session(req,db,role);if(s)await run(db,'DELETE FROM sessions WHERE token_hash=?',s.token_hash);return response({ok:true},200,{'set-cookie':cookie('mo_'+role,'',0)})}
 async function throttle(db,key,limit,seconds){const k=await hash(key);await run(db,'INSERT INTO login_attempts VALUES (?,1,?) ON CONFLICT(key) DO UPDATE SET attempts=CASE WHEN expires_at<=? THEN 1 ELSE attempts+1 END,expires_at=CASE WHEN expires_at<=? THEN excluded.expires_at ELSE expires_at END',k,now()+seconds,now(),now());const r=await one(db,'SELECT attempts FROM login_attempts WHERE key=?',k);if(r.attempts>limit)fail('Muitas tentativas. Tente novamente mais tarde.',429)}
 async function body(req){if(!req.headers.get('content-type')?.includes('application/json'))fail('Envie JSON.',415);let raw=await req.text();if(raw.length>750000)fail('Arquivo ou formulário muito grande.',413);try{return JSON.parse(raw)}catch{fail('JSON inválido.')}}
 async function app(req,env){
  const u=new URL(req.url),p=u.pathname,m=req.method,db=env.DB;
  if(!p.startsWith('/api/')){
-  const asset = await env.ASSETS.fetch(req);
+  const asset=await env.ASSETS.fetch(req);
   const h=new Headers(asset.headers);h.set('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https: data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'");h.set('X-Content-Type-Options','nosniff');h.set('Referrer-Policy','strict-origin-when-cross-origin');return new Response(asset.body,{status:asset.status,headers:h});
  }
  if(!db)fail('Banco ainda não configurado.',503);
  if(!['GET','HEAD'].includes(m)&&req.headers.get('origin')!==u.origin)fail('Origem não permitida.',403);
  const clock=localClock(),ip=req.headers.get('cf-connecting-ip')||'local';
  if(p==='/api/public'&&m==='GET'){
- const [cities,companies,routes,notices,banners,settings]=await Promise.all([all(db,'SELECT * FROM cities WHERE active=1 ORDER BY name'),all(db,'SELECT * FROM companies WHERE active=1 ORDER BY name'),all(db,'SELECT r.*,o.name origin,d.name destination,c.name company FROM routes r JOIN cities o ON o.id=r.origin_id JOIN cities d ON d.id=r.destination_id JOIN companies c ON c.id=r.company_id WHERE r.active=1 AND o.active=1 AND d.active=1 AND c.active=1'),all(db,"SELECT * FROM notices WHERE active=1 AND (start_date='' OR start_date<=?) AND (end_date='' OR end_date>=?) ORDER BY id DESC",clock.date,clock.date),all(db,"SELECT id,title,image_url,target_url FROM banners WHERE active=1 AND (start_date='' OR start_date<=?) AND (end_date='' OR end_date>=?) ORDER BY id DESC",clock.date,clock.date),all(db,'SELECT * FROM settings')]);return response({cities,companies,routes,notices,banners,settings:Object.fromEntries(settings.map(x=>[x.key,x.value])),clock})}
- if(p==='/api/passenger'&&m==='GET'){const s=await session(req,db,'passenger');return response({profile:s?await one(db,'SELECT name,residence FROM passengers WHERE id=?',s.passenger_id):null})}
+ const [cities,companies,routes,notices,banners,settings,residenceOptions]=await Promise.all([all(db,'SELECT * FROM cities WHERE active=1 ORDER BY name'),all(db,'SELECT * FROM companies WHERE active=1 ORDER BY name'),all(db,'SELECT r.*,o.name origin,d.name destination,c.name company FROM routes r JOIN cities o ON o.id=r.origin_id JOIN cities d ON d.id=r.destination_id JOIN companies c ON c.id=r.company_id WHERE r.active=1 AND o.active=1 AND d.active=1 AND c.active=1'),all(db,"SELECT * FROM notices WHERE active=1 AND (start_date='' OR start_date<=?) AND (end_date='' OR end_date>=?) ORDER BY id DESC",clock.date,clock.date),all(db,"SELECT id,title,image_url,target_url FROM banners WHERE active=1 AND (start_date='' OR start_date<=?) AND (end_date='' OR end_date>=?) ORDER BY id DESC",clock.date,clock.date),all(db,'SELECT * FROM settings'),all(db,'SELECT id,municipality,locality FROM residence_options WHERE active=1 ORDER BY municipality,locality')]);return response({cities,companies,routes,notices,banners,residenceOptions,settings:Object.fromEntries(settings.map(x=>[x.key,x.value])),clock})}
+ if(p==='/api/passenger'&&m==='GET'){
+  const s=await session(req,db,'passenger');if(!s)return response({profile:null});
+  if(!s.can_manage)return response({profile:{canManage:false}});
+  const person=await one(db,'SELECT name,residence FROM passengers WHERE id=?',s.passenger_id);
+  return response({profile:person?{...person,canManage:true}:null});
+ }
+ if(p==='/api/passenger/access'&&m==='POST'){
+  await throttle(db,'phone-access:'+ip,25,3600);
+  const b=await body(req),phone=normalizePhone(b.phone);
+  // Phone recognition is not authentication: never disclose profile data or grant edit/delete.
+  const person=await one(db,'SELECT id FROM passengers WHERE phone=?',phone);
+  if(!person)return response({registered:false});
+  await run(db,'UPDATE passengers SET last_seen=CURRENT_TIMESTAMP WHERE id=?',person.id);
+  return response({registered:true,profile:{canManage:false}},200,{'set-cookie':await newSession(db,'passenger',person.id,false)});
+ }
  if(p==='/api/passenger'&&m==='POST'){
-  await throttle(db,'register:'+ip,15,3600);const b=await body(req),name=str(b.name,100,true),phone=String(b.phone||'').replace(/\D/g,''),residence=str(b.residence,120,true);if(!/^\d{10,11}$/.test(phone))fail('Informe o telefone com DDD (10 ou 11 dígitos).');if(b.consent!==true)fail('Confirme a leitura do aviso de privacidade.');
-  const s=await session(req,db,'passenger');const id=s?.passenger_id||crypto.randomUUID();
-  if(s)await run(db,'UPDATE passengers SET name=?,phone=?,residence=?,last_seen=CURRENT_TIMESTAMP WHERE id=?',name,phone,residence,id);else await run(db,'INSERT INTO passengers(id,name,phone,residence) VALUES (?,?,?,?)',id,name,phone,residence);
-  return response({profile:{name,residence}},200,{'set-cookie':await newSession(db,'passenger',id)});
+  await throttle(db,'register:'+ip,15,3600);
+  const b=await body(req),name=str(b.name,100,true),phone=normalizePhone(b.phone);
+  if(b.consent!==true)fail('Confirme a leitura do aviso de privacidade.');
+  const loc=await one(db,'SELECT municipality,locality FROM residence_options WHERE id=? AND active=1',positive(b.residence_id));
+  if(!loc)fail('Selecione o município e a comunidade da lista.');
+  const residence=str(loc.municipality+' • '+loc.locality,230,true);
+  const existing=await one(db,'SELECT id FROM passengers WHERE phone=?',phone);
+  if(existing)fail('Este telefone já está cadastrado. Volte e acesse com seu número.',409);
+  const id=crypto.randomUUID();
+  // The unique index also protects against simultaneous requests.
+  await run(db,'INSERT INTO passengers(id,name,phone,residence) VALUES (?,?,?,?)',id,name,phone,residence);
+  return response({profile:{name,residence,canManage:true}},200,{'set-cookie':await newSession(db,'passenger',id,true)});
  }
  if(p==='/api/passenger/logout'&&m==='POST')return logout(req,db,'passenger');
- if(p==='/api/passenger/delete'&&m==='POST'){const s=await session(req,db,'passenger');if(!s)fail('Cadastro necessário.',401);await run(db,'DELETE FROM passengers WHERE id=?',s.passenger_id);return response({ok:true},200,{'set-cookie':cookie('mo_passenger','',0)})}
+ if(p==='/api/passenger/delete'&&m==='POST'){
+  const s=await session(req,db,'passenger');if(!s)fail('Cadastro necessário.',401);
+  if(!s.can_manage)fail('Para excluir ou corrigir seus dados, entre em contato com a administração.',403);
+  await run(db,'DELETE FROM passengers WHERE id=?',s.passenger_id);
+  return response({ok:true},200,{'set-cookie':cookie('mo_passenger','',0)})
+ }
+ if(p==='/api/offline/snapshot'&&m==='GET'){
+  const s=await session(req,db,'passenger');if(!s)fail('Cadastre-se e acesse online antes da sincronização.',401);
+  // Full set of active schedules, with no passenger data and no search-count side effect.
+  const rows=await all(db,"SELECT s.id,s.route_id,s.departure,s.day_type,s.specific_date,s.status,s.notes,r.fare,r.duration,r.origin_id,r.destination_id,r.name route_name,r.schedule_updated_at,o.name origin,d.name destination,c.name company FROM schedules s JOIN routes r ON r.id=s.route_id JOIN cities o ON o.id=r.origin_id JOIN cities d ON d.id=r.destination_id JOIN companies c ON c.id=r.company_id WHERE s.active=1 AND r.active=1 AND o.active=1 AND d.active=1 AND c.active=1 ORDER BY s.departure,s.id LIMIT 10001");
+  if(rows.length>10000)fail('O volume de horários excede o limite de sincronização offline.',413);
+  const holidays=await all(db,'SELECT id,date,name,city_id FROM holidays WHERE active=1 AND date>=? ORDER BY date',clock.date);
+  const last=await one(db,"SELECT value FROM settings WHERE key='schedule_updated_at'");
+  return response({rows,holidays,lastUpdated:last?.value||'',syncedAt:new Date().toISOString()});
+ }
  if(p==='/api/search'&&m==='POST'){
   const s=await session(req,db,'passenger');if(!s)fail('Cadastre-se para consultar os horários.',401);await throttle(db,'search:'+s.passenger_id,200,3600);const b=await body(req),o=b.origin?positive(b.origin):null,d=b.destination?positive(b.destination):null,date=dateVal(b.date||clock.date,true);if(date<clock.date)fail('Selecione hoje ou uma data futura.');
   if(o&&d&&o===d)fail('Selecione cidades diferentes.');if(o&&!await one(db,'SELECT id FROM cities WHERE id=? AND active=1',o)||d&&!await one(db,'SELECT id FROM cities WHERE id=? AND active=1',d))fail('Cidade inválida.');
-  const rows=await all(db,'SELECT s.*, r.fare,r.duration,r.origin_id,r.destination_id,r.name route_name,o.name origin,d.name destination,c.name company,c.whatsapp,c.logo FROM schedules s JOIN routes r ON r.id=s.route_id JOIN cities o ON o.id=r.origin_id JOIN cities d ON d.id=r.destination_id JOIN companies c ON c.id=r.company_id WHERE s.active=1 AND r.active=1 AND o.active=1 AND d.active=1 AND c.active=1 AND (? IS NULL OR r.origin_id=?) AND (? IS NULL OR r.destination_id=?) ORDER BY s.departure',o,o,d,d);
+  const rows=await all(db,'SELECT s.*, r.fare,r.duration,r.origin_id,r.destination_id,r.name route_name,r.schedule_updated_at,o.name origin,d.name destination,c.name company,c.whatsapp,c.logo FROM schedules s JOIN routes r ON r.id=s.route_id JOIN cities o ON o.id=r.origin_id JOIN cities d ON d.id=r.destination_id JOIN companies c ON c.id=r.company_id WHERE s.active=1 AND r.active=1 AND o.active=1 AND d.active=1 AND c.active=1 AND (? IS NULL OR r.origin_id=?) AND (? IS NULL OR r.destination_id=?) ORDER BY s.departure',o,o,d,d);
   const holidays=await all(db,'SELECT * FROM holidays WHERE date=? AND active=1',date),isHoliday=id=>holidays.some(h=>h.city_id===null||h.city_id===id);
   const filtered=rows.filter(r=>eligible(r,date,isHoliday(r.origin_id))&&(date!==clock.date||b.includePast===true||r.departure>=clock.time));
   const unique=new Map();for(const row of filtered){const k=row.route_id+'|'+row.departure;const old=unique.get(k);if(!old||row.day_type==='especifico'||row.status==='cancelada')unique.set(k,row)}
-  await run(db,'INSERT INTO searches(passenger_id,origin_id,destination_id) VALUES(?,?,?)',s.passenger_id,o,d);await run(db,'UPDATE passengers SET last_seen=CURRENT_TIMESTAMP WHERE id=?',s.passenger_id);
-  return response({rows:[...unique.values()],holidays,date,clock});
+  if(b.refresh!==true){await run(db,'INSERT INTO searches(passenger_id,origin_id,destination_id) VALUES(?,?,?)',s.passenger_id,o,d);await run(db,'UPDATE passengers SET last_seen=CURRENT_TIMESTAMP WHERE id=?',s.passenger_id);}
+  const last=await one(db,"SELECT value FROM settings WHERE key='schedule_updated_at'");return response({rows:[...unique.values()],holidays,date,clock,lastUpdated:last?.value||''});
  }
- if(p==='/api/report'&&m==='POST'){const s=await session(req,db,'passenger');if(!s)fail('Cadastre-se primeiro.',401);await throttle(db,'report:'+s.passenger_id,10,3600);const b=await body(req);await run(db,'INSERT INTO reports(passenger_id,message) VALUES (?,?)',s.passenger_id,str(b.message,1000,true));return response({ok:true})}
+ if(p==='/api/report'&&m==='POST'){const s=await session(req,db,'passenger');if(!s)fail('Cadastre-se primeiro.',401);await throttle(db,'report:'+s.passenger_id,10,3600);const b=await body(req);await run(db,'INSERT INTO reports(passenger_id,message) VALUES (?,?)',s.can_manage?s.passenger_id:null,str(b.message,1000,true));return response({ok:true})}
  if(/^\/api\/ad\/\d+\/(impression|click)$/.test(p)&&m==='POST'){const [, , ,id,kind]=p.split('/');await throttle(db,'ad:'+ip+':'+id+':'+kind,100,3600);await run(db,'UPDATE banners SET '+(kind==='click'?'clicks':'impressions')+'='+ (kind==='click'?'clicks':'impressions')+"+1 WHERE id=? AND active=1 AND (start_date='' OR start_date<=?) AND (end_date='' OR end_date>=?)",Number(id),clock.date,clock.date);return response({ok:true})}
  if(p==='/api/admin/login'&&m==='POST'){
   await throttle(db,'admin:'+ip,8,900);if(!env.ADMIN_PASSWORD||env.ADMIN_PASSWORD.length<14)fail('Configure o segredo ADMIN_PASSWORD (mínimo 14 caracteres).',503);const b=await body(req),a=await hash(String(b.password||'')),z=await hash(env.ADMIN_PASSWORD);let diff=0;for(let i=0;i<a.length;i++)diff|=a.charCodeAt(i)^z.charCodeAt(i);if(diff)fail('Senha incorreta.',401);return response({ok:true},200,{'set-cookie':await newSession(db,'admin')});
