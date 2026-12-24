@@ -52,6 +52,17 @@ async function app(req,env){
  const clock=localClock(),ip=req.headers.get('cf-connecting-ip')||'local';
  if(p==='/api/public'&&m==='GET'){
  const [cities,companies,routes,notices,banners,settings,residenceOptions]=await Promise.all([all(db,'SELECT * FROM cities WHERE active=1 ORDER BY name'),all(db,'SELECT * FROM companies WHERE active=1 ORDER BY name'),all(db,'SELECT r.*,o.name origin,d.name destination,c.name company FROM routes r JOIN cities o ON o.id=r.origin_id JOIN cities d ON d.id=r.destination_id JOIN companies c ON c.id=r.company_id WHERE r.active=1 AND o.active=1 AND d.active=1 AND c.active=1'),all(db,"SELECT * FROM notices WHERE active=1 AND (start_date='' OR start_date<=?) AND (end_date='' OR end_date>=?) ORDER BY id DESC",clock.date,clock.date),all(db,"SELECT id,title,image_url,target_url FROM banners WHERE active=1 AND (start_date='' OR start_date<=?) AND (end_date='' OR end_date>=?) ORDER BY id DESC",clock.date,clock.date),all(db,'SELECT * FROM settings'),all(db,'SELECT id,municipality,locality FROM residence_options WHERE active=1 ORDER BY municipality,locality')]);return response({cities,companies,routes,notices,banners,residenceOptions,settings:Object.fromEntries(settings.map(x=>[x.key,x.value])),clock})}
+ // Integração do Georgino na Mão: somente horários públicos, sem sessão,
+ // cadastro, rastreamento ou informações pessoais dos passageiros.
+ if(p==='/api/georgino/schedules'&&m==='GET'){
+  const date=dateVal(u.searchParams.get('date')||clock.date,true);if(date<clock.date)fail('Selecione hoje ou data futura.');
+  const rows=await all(db,"SELECT s.id,s.route_id,s.departure,s.day_type,s.specific_date,s.status,s.notes,r.origin_id,o.name origin,d.name destination,c.name company FROM schedules s JOIN routes r ON r.id=s.route_id JOIN cities o ON o.id=r.origin_id JOIN cities d ON d.id=r.destination_id JOIN companies c ON c.id=r.company_id WHERE s.active=1 AND r.active=1 AND o.active=1 AND d.active=1 AND c.active=1 ORDER BY s.departure,s.id LIMIT 10001");
+  if(rows.length>10000)fail('Volume de horários muito grande.',413);
+  const holidays=await all(db,'SELECT name,city_id FROM holidays WHERE date=? AND active=1',date);
+  const unique=new Map();for(const row of rows.filter(r=>eligible(r,date,holidays.some(h=>h.city_id===null||h.city_id===r.origin_id)))){const k=row.route_id+'|'+row.departure,old=unique.get(k);if(!old||row.day_type==='especifico'||row.status==='cancelada')unique.set(k,row)}
+  const last=await one(db,"SELECT value FROM settings WHERE key='schedule_updated_at'");
+  return response({date,rows:[...unique.values()].map(({origin,destination,company,departure,status,notes})=>({origin,destination,company,departure,status,notes})),holidays:holidays.map(h=>({name:h.name})),lastUpdated:last?.value||''});
+ }
  if(p==='/api/passenger'&&m==='GET'){
   const s=await session(req,db,'passenger');if(!s)return response({profile:null});
   if(!s.can_manage)return response({profile:{canManage:false}});
